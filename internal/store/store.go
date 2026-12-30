@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
+	"usdt_payout/internal/amount"
 
 	_ "modernc.org/sqlite"
 )
@@ -20,6 +22,24 @@ type Order struct {
 }
 
 type Store struct{ db *sql.DB }
+
+func OpenReadOnly(path string) (*Store, error) {
+	p, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(p), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec("SELECT id FROM payout_orders LIMIT 1"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db}, nil
+}
 
 func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
@@ -42,6 +62,7 @@ func Open(path string) (*Store, error) {
 		 next_attempt_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
 		 UNIQUE(app_id, merchant_order_no))`,
 		`CREATE INDEX IF NOT EXISTS idx_payout_queue ON payout_orders(status,next_attempt_at,id)`,
+		`CREATE INDEX IF NOT EXISTS idx_payout_created ON payout_orders(created_at)`,
 	} {
 		if _, err = db.Exec(q); err != nil {
 			db.Close()
@@ -57,16 +78,53 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) Create(ctx context.Context, o *Order) (bool, error) {
+var ErrLimit = errors.New("withdrawal limit exceeded")
+
+func (s *Store) Create(ctx context.Context, o *Order, limits [3]int64) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
 	now := time.Now().Unix()
-	res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO payout_orders
+	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO payout_orders
 	(withdraw_no,merchant_order_no,app_id,chain_type,amount,to_address,attach,notify_url,status,created_at,updated_at)
 	VALUES(?,?,?,?,?,?,?,?, 'queued',?,?)`, o.WithdrawNo, o.MerchantOrderNo, o.AppID, o.ChainType, o.Amount, o.ToAddress, o.Attach, o.NotifyURL, now, now)
 	if err != nil {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
-	return n == 1, nil
+	if n != 1 {
+		return false, nil
+	}
+	units, _, err := amount.ParseUSDT(o.Amount)
+	if err != nil || units > limits[0] {
+		return false, ErrLimit
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT amount,created_at FROM payout_orders WHERE created_at>?`, now-86400)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var value string
+		var at int64
+		if err = rows.Scan(&value, &at); err != nil {
+			return false, err
+		}
+		v, _, err := amount.ParseUSDT(value)
+		if err != nil || v > limits[2] || (at > now-60 && v > limits[1]) {
+			return false, ErrLimit
+		}
+		limits[2] -= v
+		if at > now-60 {
+			limits[1] -= v
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 func (s *Store) ByMerchant(ctx context.Context, appID, merchant string) (*Order, error) {

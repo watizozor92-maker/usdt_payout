@@ -2,11 +2,19 @@ services:
   usdt-payout:
     build: .
     restart: unless-stopped
-    env_file: .env
+    environment:
+      APP_ID: ${APP_ID:?required}
+      APP_SECRET: ${APP_SECRET:?required}
+      PAYOUT_PAUSED: "true"
+      DB_PATH: /app/data/payout.db
+    read_only: true
+    user: "21088:21088"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
       - "127.0.0.1:8088:8088"
     volumes:
-      - ./data:/app/data
+      - ./data:/app/data:ro
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8088/healthz"]
       interval: 15s

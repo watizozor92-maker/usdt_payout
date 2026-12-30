@@ -23,14 +23,20 @@ func main() {
 		slog.Error("configuration error", "error", e)
 		os.Exit(1)
 	}
-	s, e := store.Open(c.DBPath)
+	open := store.Open
+	if c.Paused {
+		open = store.OpenReadOnly
+	}
+	s, e := open(c.DBPath)
 	if e != nil {
 		slog.Error("open database", "error", e)
 		os.Exit(1)
 	}
 	defer s.Close()
 	var chain worker.Chain
-	if c.Driver == "mock" {
+	if c.Paused {
+		slog.Warn("withdrawals paused; read-only queries only")
+	} else if c.Driver == "mock" {
 		slog.Warn("MOCK payout driver enabled; no real funds will move")
 		chain = worker.MockChain{}
 	} else {
@@ -43,8 +49,11 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	w := &worker.Worker{Store: s, Chain: chain, Secret: c.AppSecret, CallbackKey: c.CallbackKey, MaxAttempts: c.MaxAttempts, CallbackMax: c.CallbackMaxAttempts, ConfirmTimeout: c.TronConfirmTimeout}
-	w.Run(ctx, c.Workers)
-	h := (&api.API{Store: s, AppID: c.AppID, Secret: c.AppSecret, AllowedHosts: c.CallbackAllowedHosts}).Handler()
+	w.CallbackURL = c.CallbackURL
+	if !c.Paused {
+		w.Run(ctx, c.Workers)
+	}
+	h := (&api.API{Paused: c.Paused, Limits: c.Limits, CallbackURL: c.CallbackURL, Store: s, AppID: c.AppID, Secret: c.AppSecret, AllowedHosts: c.CallbackAllowedHosts}).Handler()
 	srv := &http.Server{Addr: c.HTTPAddr, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
 		slog.Info("USDT payout service started", "addr", c.HTTPAddr, "driver", c.Driver)

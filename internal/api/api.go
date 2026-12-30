@@ -5,10 +5,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +21,9 @@ import (
 )
 
 type API struct {
+	Paused        bool
+	Limits        [3]int64
+	CallbackURL   string
 	Store         *store.Store
 	AppID, Secret string
 	AllowedHosts  []string
@@ -39,12 +44,20 @@ func (a *API) Handler() http.Handler {
 }
 
 func (a *API) withdraw(w http.ResponseWriter, r *http.Request) {
+	if a.Paused {
+		fail(w, 503, "withdrawals paused")
+		return
+	}
 	v, e := readValues(r)
 	if e != nil {
 		fail(w, 400, "invalid request: "+e.Error())
 		return
 	}
-	required := []string{"appId", "merchantOrderNo", "chainType", "crypto", "toAddress", "notify_url", "signature"}
+	required := []string{"appId", "merchantOrderNo", "chainType", "crypto", "toAddress", "notify_url", "signature", "timestamp"}
+	if len(v) > len(required) && (len(v) != len(required)+1 || v["attach"] == "") {
+		fail(w, 400, "unexpected field")
+		return
+	}
 	for _, k := range required {
 		if strings.TrimSpace(v[k]) == "" {
 			fail(w, 400, k+" is required")
@@ -53,6 +66,12 @@ func (a *API) withdraw(w http.ResponseWriter, r *http.Request) {
 	}
 	if v["appId"] != a.AppID || !signature.Verify(v, a.Secret, v["signature"]) {
 		fail(w, 401, "authentication failed")
+		return
+	}
+	ts, err := strconv.ParseInt(v["timestamp"], 10, 64)
+	now := time.Now().Unix()
+	if err != nil || ts < now-300 || ts > now+30 {
+		fail(w, 401, "expired request")
 		return
 	}
 	if v["chainType"] != "1" {
@@ -77,7 +96,11 @@ func (a *API) withdraw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	o := &store.Order{WithdrawNo: newID(), MerchantOrderNo: v["merchantOrderNo"], AppID: v["appId"], ChainType: v["chainType"], Amount: normalized, ToAddress: v["toAddress"], Attach: v["attach"], NotifyURL: v["notify_url"]}
-	created, e := a.Store.Create(r.Context(), o)
+	created, e := a.Store.Create(r.Context(), o, a.Limits)
+	if errors.Is(e, store.ErrLimit) {
+		fail(w, 429, "withdrawal limit exceeded")
+		return
+	}
 	if e != nil {
 		slog.Error("create order", "error", e)
 		fail(w, 500, "internal error")
@@ -104,7 +127,7 @@ func (a *API) query(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, e.Error())
 		return
 	}
-	if v["appId"] != a.AppID || v["merchantOrderNo"] == "" || !signature.Verify(v, a.Secret, v["signature"]) {
+	if len(v) != 3 || v["appId"] != a.AppID || v["merchantOrderNo"] == "" || !signature.Verify(v, a.Secret, v["signature"]) {
 		fail(w, 401, "authentication failed")
 		return
 	}
@@ -117,12 +140,12 @@ func (a *API) query(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "internal error")
 		return
 	}
-	write(w, 200, response{Code: 0, Msg: "success", Data: map[string]any{"withdraw_no": o.WithdrawNo, "merchant_order_no": o.MerchantOrderNo, "status": publicStatus(o), "amount": o.Amount, "to_address": o.ToAddress, "txid": o.TxID, "error": o.LastError}})
+	write(w, 200, response{Code: 0, Msg: "success", Data: map[string]any{"withdraw_no": o.WithdrawNo, "merchant_order_no": o.MerchantOrderNo, "status": publicStatus(o), "amount": o.Amount, "to_address": o.ToAddress, "txid": o.TxID}})
 }
 
 func (a *API) validateCallback(s string) error {
 	u, e := url.Parse(s)
-	if e != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+	if e != nil || s != a.CallbackURL || u.Hostname() == "" || u.Scheme != "https" || u.User != nil {
 		return errors.New("invalid notify_url")
 	}
 	if len(a.AllowedHosts) > 0 {
@@ -137,24 +160,55 @@ func (a *API) validateCallback(s string) error {
 	return nil
 }
 func readValues(r *http.Request) (map[string]string, error) {
+	bad := errors.New("invalid request fields")
+	if r.URL.RawQuery != "" {
+		return nil, bad
+	}
 	v := map[string]string{}
 	ct := r.Header.Get("Content-Type")
 	if strings.Contains(ct, "application/json") {
-		var raw map[string]any
 		d := json.NewDecoder(r.Body)
 		d.UseNumber()
-		if e := d.Decode(&raw); e != nil {
-			return nil, e
+		if tok, e := d.Token(); e != nil || tok != json.Delim('{') {
+			return nil, bad
 		}
-		for k, x := range raw {
+		for d.More() {
+			tok, e := d.Token()
+			k, ok := tok.(string)
+			if _, exists := v[k]; e != nil || !ok || exists {
+				return nil, bad
+			}
+			var x any
+			if d.Decode(&x) != nil {
+				return nil, bad
+			}
+			switch x.(type) {
+			case string, json.Number:
+			default:
+				return nil, bad
+			}
 			v[k] = strings.TrimSpace(toString(x))
+		}
+		if tok, e := d.Token(); e != nil || tok != json.Delim('}') {
+			return nil, bad
+		}
+		if _, e := d.Token(); e != io.EOF {
+			return nil, bad
 		}
 	} else {
 		if e := r.ParseForm(); e != nil {
 			return nil, e
 		}
 		for k := range r.Form {
+			if len(r.Form[k]) != 1 {
+				return nil, bad
+			}
 			v[k] = strings.TrimSpace(r.Form.Get(k))
+		}
+	}
+	for k, x := range v {
+		if strings.ContainsAny(k+x, "&=\r\n\x00") {
+			return nil, bad
 		}
 	}
 	return v, nil
@@ -172,6 +226,9 @@ func toString(v any) string {
 }
 func newID() string { b := make([]byte, 12); _, _ = rand.Read(b); return "wd_" + hex.EncodeToString(b) }
 func publicStatus(o *store.Order) string {
+	if o.Result == "failed" && o.TxID != "" && strings.Contains(o.LastError, "TRANSACTION_EXPIRATION_ERROR") {
+		return "processing"
+	}
 	if o.Result == "success" || o.Result == "failed" {
 		return o.Result
 	}
@@ -187,7 +244,7 @@ func write(w http.ResponseWriter, status int, v any) {
 }
 func limitBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		next.ServeHTTP(w, r)
 	})
 }

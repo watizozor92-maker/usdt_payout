@@ -20,7 +20,7 @@ import (
 type Chain interface {
 	Prepare(context.Context, string, int64) (tron.Prepared, error)
 	Broadcast(context.Context, string) error
-	Confirm(context.Context, string) (bool, error)
+	Confirm(context.Context, string, string, int64) (bool, error)
 }
 type Worker struct {
 	Store                    *store.Store
@@ -29,6 +29,7 @@ type Worker struct {
 	MaxAttempts, CallbackMax int
 	ConfirmTimeout           time.Duration
 	HTTP                     *http.Client
+	CallbackURL              string
 }
 
 func (w *Worker) Run(ctx context.Context, n int) {
@@ -64,7 +65,8 @@ func (w *Worker) process(ctx context.Context, o *store.Order) {
 		_ = w.Store.MarkFailed(ctx, o.ID, e.Error())
 		return
 	}
-	if o.SignedTx == "" {
+	fresh := o.SignedTx == ""
+	if fresh {
 		p, e := w.Chain.Prepare(ctx, o.ToAddress, units)
 		if e != nil {
 			w.retryOrFail(ctx, o, e)
@@ -76,18 +78,19 @@ func (w *Worker) process(ctx context.Context, o *store.Order) {
 		}
 		o.TxID, o.SignedTx = p.TxID, p.SignedJSON
 	}
-	if e = w.Chain.Broadcast(ctx, o.SignedTx); e != nil {
-		w.retryOrFail(ctx, o, e)
-		return
+	if fresh {
+		if e = w.Chain.Broadcast(ctx, o.SignedTx); e != nil {
+			slog.Warn("broadcast uncertain; checking original transaction", "withdraw_no", o.WithdrawNo)
+		}
 	}
 	deadline := time.Now().Add(w.ConfirmTimeout)
 	for time.Now().Before(deadline) {
-		ok, e := w.Chain.Confirm(ctx, o.TxID)
+		ok, e := w.Chain.Confirm(ctx, o.TxID, o.ToAddress, units)
 		if e != nil {
 			if errors.Is(e, tron.ErrTransactionFailed) {
 				_ = w.Store.MarkFailed(ctx, o.ID, e.Error())
 			} else {
-				_ = w.Store.Retry(ctx, o.ID, "confirming", e.Error(), 15*time.Second)
+				w.pending(ctx, o)
 			}
 			return
 		}
@@ -101,7 +104,17 @@ func (w *Worker) process(ctx context.Context, o *store.Order) {
 			return
 		}
 	}
-	_ = w.Store.Retry(ctx, o.ID, "confirming", "confirmation pending", 15*time.Second)
+	w.pending(ctx, o)
+}
+func (w *Worker) pending(ctx context.Context, o *store.Order) {
+	status := "confirming"
+	if o.Attempts >= w.MaxAttempts {
+		status = "review"
+		slog.Error("manual reconciliation required", "withdraw_no", o.WithdrawNo)
+	}
+	if err := w.Store.Retry(ctx, o.ID, status, "confirmation pending", 15*time.Second); err != nil {
+		slog.Error("save pending state", "error", err)
+	}
 }
 func (w *Worker) retryOrFail(ctx context.Context, o *store.Order, e error) {
 	slog.Error("payout attempt failed", "withdraw_no", o.WithdrawNo, "attempt", o.Attempts, "error", e)
@@ -146,6 +159,9 @@ func (w *Worker) callbackLoop(ctx context.Context) {
 	}
 }
 func (w *Worker) callback(ctx context.Context, o *store.Order) error {
+	if w.CallbackURL == "" || o.NotifyURL != w.CallbackURL {
+		return errors.New("callback destination mismatch")
+	}
 	status := "failed"
 	if o.Result == "success" {
 		status = "completed"
@@ -192,5 +208,5 @@ type MockChain struct{}
 func (MockChain) Prepare(_ context.Context, to string, units int64) (tron.Prepared, error) {
 	return tron.Prepared{TxID: fmt.Sprintf("mock-%d", time.Now().UnixNano()), SignedJSON: `{"mock":true}`}, nil
 }
-func (MockChain) Broadcast(context.Context, string) error       { return nil }
-func (MockChain) Confirm(context.Context, string) (bool, error) { return true, nil }
+func (MockChain) Broadcast(context.Context, string) error                      { return nil }
+func (MockChain) Confirm(context.Context, string, string, int64) (bool, error) { return true, nil }

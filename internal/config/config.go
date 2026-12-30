@@ -3,13 +3,18 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"usdt_payout/internal/amount"
 )
 
 type Config struct {
+	Paused                                                       bool
+	CallbackURL                                                  string
+	Limits                                                       [3]int64
 	HTTPAddr, DBPath, AppID, AppSecret, CallbackKey              string
 	CallbackAllowedHosts                                         []string
 	Driver, TronAPIURL, TronAPIKey, TronPrivateKey, TronContract string
@@ -19,6 +24,7 @@ type Config struct {
 
 func Load() (Config, error) {
 	c := Config{
+		Paused:   os.Getenv("PAYOUT_PAUSED") != "false",
 		HTTPAddr: env("HTTP_ADDR", ":8088"), DBPath: env("DB_PATH", "./data/payout.db"),
 		AppID: os.Getenv("APP_ID"), AppSecret: os.Getenv("APP_SECRET"), CallbackKey: os.Getenv("CALLBACK_KEY"),
 		Driver: env("PAYOUT_DRIVER", "tron"), TronAPIURL: strings.TrimRight(env("TRON_API_URL", "https://api.trongrid.io"), "/"),
@@ -46,8 +52,27 @@ func Load() (Config, error) {
 	if len(c.AppSecret) < 32 {
 		return c, errors.New("APP_SECRET must contain at least 32 characters")
 	}
-	if c.CallbackKey == "" {
-		return c, errors.New("CALLBACK_KEY is required")
+	if c.Paused {
+		return c, nil
+	}
+	// The game uses a fixed compatibility marker. HMAC authentication uses AppSecret.
+	if strings.TrimSpace(c.CallbackKey) == "" || strings.ContainsAny(c.CallbackKey, "&=\r\n") || c.CallbackKey == c.AppSecret {
+		return c, errors.New("invalid CALLBACK_KEY; keep it separate from APP_SECRET")
+	}
+	for i, k := range []string{"MAX_USDT_PER_ORDER", "MAX_USDT_PER_MINUTE", "MAX_USDT_PER_DAY"} {
+		v, _, err := amount.ParseUSDT(os.Getenv(k))
+		if err != nil {
+			return c, fmt.Errorf("invalid %s", k)
+		}
+		c.Limits[i] = v
+	}
+	c.CallbackURL = os.Getenv("CALLBACK_URL")
+	u, err := url.Parse(c.CallbackURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Port() != "" || u.Path == "" || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(c.CallbackURL, "&=") {
+		return c, errors.New("fixed HTTPS CALLBACK_URL required")
+	}
+	if c.TronAPIURL != "https://api.trongrid.io" || c.TronContract != "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" || c.TronConfirmations < 20 || c.MaxAttempts < 1 || c.TronConfirmTimeout <= 0 {
+		return c, errors.New("invalid mainnet settings")
 	}
 	if c.Workers < 1 || c.Workers > 16 {
 		return c, errors.New("WORKERS must be between 1 and 16")
