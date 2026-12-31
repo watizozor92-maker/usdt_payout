@@ -3,6 +3,8 @@ package worker
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 	"usdt_payout/internal/store"
@@ -51,6 +53,37 @@ func TestUncertainBroadcastNeedsReview(t *testing.T) {
 	if _, err = s.ClaimCallback(ctx); !store.IsNotFound(err) {
 		t.Fatal("unexpected callback")
 	}
+}
+
+// PHP 侧业务失败回 HTTP 200 + 'fail' 正文，Go 必须视为失败重试而非已送达。
+func TestCallbackRequiresSuccessBody(t *testing.T) {
+	ctx := context.Background()
+	o := &store.Order{AppID: "app", MerchantOrderNo: "one", WithdrawNo: "w", Amount: "1",
+		NotifyURL: "", Result: "success"}
+	w := Worker{Secret: "s", CallbackKey: "k", CallbackMax: 3}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.WriteHeader(http.StatusOK)
+		_, _ = rw.Write([]byte("fail"))
+	}))
+	o.NotifyURL = srv.URL
+	w.CallbackURL = srv.URL
+	w.HTTP = srv.Client()
+	if err := w.callback(ctx, o); err == nil {
+		t.Fatal("expected error on 'fail' body")
+	}
+	srv.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		_, _ = rw.Write([]byte("success"))
+	}))
+	o.NotifyURL = srv2.URL
+	w.CallbackURL = srv2.URL
+	w.HTTP = srv2.Client()
+	if err := w.callback(ctx, o); err != nil {
+		t.Fatal("expected success on 'success' body", err)
+	}
+	srv2.Close()
 }
 
 var _ Chain = (*tron.Client)(nil)

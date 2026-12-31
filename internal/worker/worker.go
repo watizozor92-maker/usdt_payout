@@ -3,12 +3,15 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"usdt_payout/internal/amount"
@@ -183,6 +186,11 @@ func (w *Worker) callback(ctx context.Context, o *store.Order) error {
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("callback HTTP %d: %s", resp.StatusCode, data)
 	}
+	// PHP 侧业务失败时回 HTTP 200 + 'fail' 正文；只看状态码会把失败当已送达。
+	// 要求正文明确含 success 才算送达，否则按失败重试（至 CallbackMax）。
+	if !strings.Contains(strings.ToLower(string(data)), "success") {
+		return fmt.Errorf("callback body not success: %s", data)
+	}
 	return nil
 }
 func backoff(n int) time.Duration {
@@ -206,7 +214,10 @@ func sleep(ctx context.Context, d time.Duration) {
 type MockChain struct{}
 
 func (MockChain) Prepare(_ context.Context, to string, units int64) (tron.Prepared, error) {
-	return tron.Prepared{TxID: fmt.Sprintf("mock-%d", time.Now().UnixNano()), SignedJSON: `{"mock":true}`}, nil
+	// Real TRON txids are 64-char hex; the game-side callback validator
+	// rejects completed callbacks whose txid does not match that shape.
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", to, units, time.Now().UnixNano())))
+	return tron.Prepared{TxID: hex.EncodeToString(sum[:]), SignedJSON: `{"mock":true}`}, nil
 }
 func (MockChain) Broadcast(context.Context, string) error                      { return nil }
 func (MockChain) Confirm(context.Context, string, string, int64) (bool, error) { return true, nil }
